@@ -423,16 +423,17 @@ def test_deploy_frame_without_code_at_sender(
 
 
 @pytest.mark.parametrize(
-    "factory_code,rule",
+    "factory_code,rules",
     [
         pytest.param(
             Op.SSTORE(0, 1) + FACTORY_CODE,
-            MempoolRule.STATE_WRITE,
+            # An `SSTORE` outside `tx.sender`'s storage is also banned.
+            [MempoolRule.STATE_WRITE, MempoolRule.BANNED_OPCODE],
             id="writes_own_storage",
         ),
         pytest.param(
             Op.POP(Op.SLOAD(0)) + FACTORY_CODE,
-            MempoolRule.STORAGE_OUTSIDE_SENDER,
+            [MempoolRule.STORAGE_OUTSIDE_SENDER],
             id="reads_own_storage",
         ),
     ],
@@ -443,7 +444,7 @@ def test_factory_storage_access(
     pre: Alloc,
     scheme: str,
     factory_code: Bytecode,
-    rule: str,
+    rules: List[str],
 ) -> None:
     """
     Refuse a deployment whose factory writes or reads its own storage,
@@ -457,7 +458,7 @@ def test_factory_storage_access(
         pre=pre,
         tx=tx,
         broadcast=False,
-        rules=[rule],
+        rules=rules,
     )
 
 
@@ -560,10 +561,26 @@ def test_deploy_frame_shape(
     pre.fund_address(sender, SENDER_BALANCE)
     deploy = deploy_frame(factory, deployment_data(initcode))
     error: TransactionException | None
+    rules = [MempoolRule.PREFIX_SHAPE]
     if shape == "two_deploy_frames":
-        frames = [deploy, deploy.model_copy(), self_verify_frame()]
+        # A `DEFAULT` frame with no flags is a `deploy` frame. The second
+        # one calls a contract that only stops, so it runs no banned
+        # opcode, writes nothing, and keeps the prefix within both caps,
+        # but it installs no code at `tx.sender`.
+        frames = [
+            deploy,
+            Frame.default(
+                target=pre.deploy_contract(code=Op.STOP),
+                gas_limit=10_000,
+                state_gas_limit=0,
+            ),
+            self_verify_frame(),
+        ]
         error = None
+        rules += [MempoolRule.DEPLOY_INSTALLS_CODE]
     elif shape == "deploy_flags":
+        # A frame with flags is no `deploy` frame, so its `CREATE2` and
+        # the code it installs at `tx.sender` are not exempt.
         frames = [
             deploy_frame(
                 factory,
@@ -573,6 +590,7 @@ def test_deploy_frame_shape(
             self_verify_frame(),
         ]
         error = None
+        rules += [MempoolRule.BANNED_OPCODE, MempoolRule.STATE_WRITE]
     elif shape == "deploy_in_verify_mode":
         # A `VERIFY` frame cannot create, and the factory never approves.
         frames = [
@@ -601,7 +619,7 @@ def test_deploy_frame_shape(
         pre=pre,
         tx=tx,
         broadcast=False,
-        rules=[MempoolRule.PREFIX_SHAPE],
+        rules=rules,
     )
 
 
