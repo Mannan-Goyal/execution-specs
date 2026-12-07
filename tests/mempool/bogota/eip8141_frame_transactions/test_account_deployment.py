@@ -3,10 +3,12 @@ Counterfactual account deployment tests for the public mempool rules of
 [EIP-8141: Frame Transaction](https://eips.ethereum.org/EIPS/eip-8141).
 
 A funded address with no code sends its first frame transaction as
-`[deploy, self_verify, user_op]`: the `deploy` frame has a factory
-`CREATE2` the wallet at `tx.sender`, then the wallet approves the owner's
-signature. Inside the first `deploy` frame the mempool allows installing
-code at `tx.sender` and writing its storage, but no other state write.
+`[proof, deploy, self_verify, user_op]`: the `proof` frame proves the
+owner's claim over the canonical signature hash, the `deploy` frame has a
+factory `CREATE2` the wallet at `tx.sender`, then the wallet approves when
+the transaction proves that claim. Inside the first `deploy` frame the
+mempool allows installing code at `tx.sender` and writing its storage, but
+no other state write.
 """
 
 from typing import List
@@ -15,7 +17,6 @@ import pytest
 from execution_testing import (
     Alloc,
     Bytecode,
-    Fork,
     Frame,
     MempoolTestFiller,
     Op,
@@ -24,20 +25,22 @@ from execution_testing import (
 )
 
 from tests.bogota.eip8141_frame_transactions.spec import Spec
+from tests.bogota.eip8141_frame_transactions.test_proof_accounts import (
+    CONTRACT_VERIFIER_CODE,
+    Owner,
+    claim_holds,
+    make_owner,
+)
 
 from .deployment import (
     FACTORY_CODE,
-    OWNERS,
     SENDER_BALANCE,
     VERIFY_GAS,
-    Owner,
     account_address,
     approving_code,
     deploy_frame,
     deployment_data,
-    owner_transaction,
     self_verify_frame,
-    signature_gas,
     wallet,
     wallet_initcode,
 )
@@ -48,7 +51,14 @@ REFERENCE_SPEC_VERSION = ref_spec_8141.version
 
 pytestmark = pytest.mark.valid_from("Bogota")
 
-with_all_schemes = pytest.mark.parametrize("scheme", OWNERS.keys())
+with_all_schemes = pytest.mark.parametrize(
+    "scheme", ["contract", "secp256k1", "p256"]
+)
+"""
+Owners proving with a contract verifier, or with the secp256k1 or P-256
+protocol verifier. leanSPHINCS is left out to keep one owner per scheme
+the tests covered before proof frames.
+"""
 
 OWNER_SLOT = 0x00
 """Slot of the wallet's storage that a constructor writes the owner to."""
@@ -73,7 +83,7 @@ def deploying_transaction(
 ) -> tuple:
     """
     Return the funded counterfactual sender and its first transaction,
-    `[deploy, self_verify, user_op]`, deploying the owner's wallet.
+    `[proof, deploy, self_verify, user_op]`, deploying the owner's wallet.
     """
     if wallet_code is None:
         wallet_code = wallet(owner)
@@ -81,10 +91,10 @@ def deploying_transaction(
     factory = pre.deploy_contract(code=factory_code)
     sender = account_address(factory, initcode)
     pre.fund_address(sender, SENDER_BALANCE)
-    tx = owner_transaction(
+    tx = Transaction(
         sender=sender,
-        owner=owner,
         frames=[
+            owner.proof(),
             deploy_frame(
                 factory,
                 deployment_data(initcode),
@@ -104,9 +114,9 @@ def test_deploy_and_self_verify(
 ) -> None:
     """
     Admit an account's first transaction, which deploys its wallet with
-    a factory and has the wallet approve the owner's signature.
+    a factory and has the wallet approve on the owner's claim.
     """
-    _, tx = deploying_transaction(pre, OWNERS[scheme]())
+    _, tx = deploying_transaction(pre, make_owner(scheme, pre, 1))
 
     mempool_test(
         pre=pre,
@@ -121,25 +131,26 @@ def test_deploy_with_paymaster(
     mempool_test: MempoolTestFiller, pre: Alloc, scheme: str
 ) -> None:
     """
-    Admit `[deploy, only_verify, pay]` from a sender that does not exist,
-    with a default-code payer approving the payment.
+    Admit `[proof, proof, deploy, only_verify, pay]` from a sender that
+    does not exist, with a default-code payer approving the payment on its
+    own proof frame.
     """
-    owner = OWNERS[scheme]()
+    owner = make_owner(scheme, pre, 1)
     initcode = wallet_initcode(wallet(owner, Spec.APPROVE_EXECUTION))
     factory = pre.deploy_contract(code=FACTORY_CODE)
     sender = account_address(factory, initcode)
     payer = pre.fund_eoa()
 
-    tx = owner_transaction(
+    tx = Transaction(
         sender=sender,
-        owner=owner,
         frames=[
+            owner.proof(),
+            Frame.proof(payer),
             deploy_frame(factory, deployment_data(initcode)),
             self_verify_frame(flags=Spec.APPROVE_EXECUTION),
             self_verify_frame(flags=Spec.APPROVE_PAYMENT, target=payer),
             user_op(pre),
         ],
-        other_signatures=[payer],
     )
 
     mempool_test(
@@ -156,14 +167,20 @@ def test_constructor_writes_sender_storage(
 ) -> None:
     """
     Admit a deployment whose constructor stores the owner in the wallet's
-    storage, which the wallet then reads to verify the signature.
+    storage, which the wallet then reads as the key of the claim it tests.
     """
-    owner = OWNERS[scheme]()
+    owner = make_owner(scheme, pre, 1)
     _, tx = deploying_transaction(
         pre,
         owner,
-        wallet_code=approving_code(owner.check(Op.SLOAD(OWNER_SLOT))),
-        constructor=Op.SSTORE(OWNER_SLOT, owner.credential),
+        wallet_code=approving_code(
+            Op.HASCLAIM(
+                owner.verifier,
+                Op.SLOAD(OWNER_SLOT),
+                Op.TXPARAM(Spec.TXPARAM_SIG_HASH),
+            )
+        ),
+        constructor=Op.SSTORE(OWNER_SLOT, owner.key),
     )
 
     mempool_test(
@@ -184,9 +201,17 @@ def test_proxy_wallet(
     `DELEGATECALL`, checks the owner the constructor stored in the
     sender's storage.
     """
-    owner = OWNERS[scheme]()
+    owner = make_owner(scheme, pre, 1)
     implementation = pre.deploy_contract(
-        code=Op.MSTORE(0, owner.check(Op.SLOAD(OWNER_SLOT))) + Op.RETURN(0, 32)
+        code=Op.MSTORE(
+            0,
+            Op.HASCLAIM(
+                owner.verifier,
+                Op.SLOAD(OWNER_SLOT),
+                Op.TXPARAM(Spec.TXPARAM_SIG_HASH),
+            ),
+        )
+        + Op.RETURN(0, 32)
     )
     proxy = approving_code(
         Op.POP(Op.DELEGATECALL(Op.GAS, implementation, 0, 0, 0, 32))
@@ -196,7 +221,7 @@ def test_proxy_wallet(
         pre,
         owner,
         wallet_code=proxy,
-        constructor=Op.SSTORE(OWNER_SLOT, owner.credential),
+        constructor=Op.SSTORE(OWNER_SLOT, owner.key),
     )
 
     mempool_test(
@@ -213,7 +238,6 @@ def test_proxy_wallet(
 def test_validation_gas_caps(
     mempool_test: MempoolTestFiller,
     pre: Alloc,
-    fork: Fork,
     scheme: str,
     dimension: str,
     over: bool,
@@ -222,21 +246,21 @@ def test_validation_gas_caps(
     Admit a deployment whose prefix budgets reach a public mempool gas
     cap exactly, and refuse it one gas over.
 
-    The execution cap counts the prefix's execution limits plus the cost
-    of validating the signatures, so it depends on the scheme.
+    The execution cap counts the execution limits of every prefix frame,
+    the owner's proof frame included, so it depends on the verifier.
     """
-    owner = OWNERS[scheme]()
+    owner = make_owner(scheme, pre, 1)
     excess = 1 if over else 0
     if dimension == "execution":
         budget = {
             "gas_limit": MempoolSpec.MAX_VERIFY_GAS
-            - signature_gas(fork, owner.scheme)
+            - owner.proof().gas_limit
             - VERIFY_GAS
             + excess
         }
         rule = MempoolRule.VERIFY_GAS
     elif dimension == "state":
-        # The `self_verify` frame has no state budget.
+        # The proof and `self_verify` frames have no state budget.
         budget = {"state_gas_limit": MempoolSpec.MAX_VERIFY_STATE_GAS + excess}
         rule = MempoolRule.VERIFY_STATE_GAS
     else:
@@ -256,17 +280,16 @@ def test_wallet_already_deployed(
     mempool_test: MempoolTestFiller, pre: Alloc, scheme: str
 ) -> None:
     """
-    Admit `[self_verify, user_op]` from a wallet that already exists,
+    Admit `[proof, self_verify, user_op]` from a wallet that already exists,
     without a `deploy` frame.
     """
-    owner = OWNERS[scheme]()
+    owner = make_owner(scheme, pre, 1)
     sender = pre.deploy_contract(code=wallet(owner), balance=SENDER_BALANCE)
 
-    tx = owner_transaction(
+    tx = Transaction(
         sender=sender,
-        owner=owner,
         nonce=1,
-        frames=[self_verify_frame(), user_op(pre)],
+        frames=[owner.proof(), self_verify_frame(), user_op(pre)],
     )
 
     mempool_test(
@@ -315,7 +338,7 @@ def test_deploy_front_run(
     valid, since the wallet still approves, but its `deploy` frame no
     longer installs code. Signed for the old nonce, it is invalid.
     """
-    owner = OWNERS[scheme]()
+    owner = make_owner(scheme, pre, 1)
     wallet_code = wallet(owner)
     initcode = wallet_initcode(wallet_code)
     factory = pre.deploy_contract(code=FACTORY_CODE)
@@ -325,11 +348,11 @@ def test_deploy_front_run(
         address=account_address(factory, initcode),
     )
 
-    tx = owner_transaction(
+    tx = Transaction(
         sender=sender,
-        owner=owner,
         nonce=nonce,
         frames=[
+            owner.proof(),
             deploy_frame(factory, deployment_data(initcode)),
             self_verify_frame(),
             user_op(pre),
@@ -375,9 +398,9 @@ def test_deploy_frame_without_code_at_sender(
     Refuse a transaction whose `deploy` frame leaves `tx.sender` without
     code.
 
-    The sender is a secp256k1 address whose default code approves its
-    signature, so the transaction stays valid whatever the `deploy` frame
-    does.
+    The sender is a secp256k1 address whose default code approves on the
+    claim of the proof frame the transaction leads with, so the transaction
+    stays valid whatever the `deploy` frame does.
     """
     sender = pre.fund_eoa(amount=SENDER_BALANCE)
     target = pre.deploy_contract(code=deploy_target)
@@ -389,7 +412,6 @@ def test_deploy_frame_without_code_at_sender(
             self_verify_frame(),
             user_op(pre),
         ],
-        signatures=[sender],
     )
 
     mempool_test(
@@ -428,7 +450,7 @@ def test_factory_storage_access(
     such as a registry of deployments or a configurable implementation.
     """
     _, tx = deploying_transaction(
-        pre, OWNERS[scheme](), factory_code=factory_code
+        pre, make_owner(scheme, pre, 1), factory_code=factory_code
     )
 
     mempool_test(
@@ -478,7 +500,7 @@ def test_constructor_violation(
     validation prefix.
     """
     _, tx = deploying_transaction(
-        pre, OWNERS[scheme](), constructor=constructor
+        pre, make_owner(scheme, pre, 1), constructor=constructor
     )
 
     mempool_test(
@@ -495,12 +517,13 @@ def test_initcode_reverts(
 ) -> None:
     """
     Refuse a deployment whose initcode reverts: the `VERIFY` frame then
-    runs the default code of a sender with no code, which rejects the
-    owner's entry, so the transaction is invalid.
+    runs the default code of a sender with no code, which finds no
+    `SECP256K1_VERIFIER` claim keyed by the sender's address, so the
+    transaction is invalid.
     """
     _, tx = deploying_transaction(
         pre,
-        OWNERS[scheme](),
+        make_owner(scheme, pre, 1),
         constructor=Op.REVERT(0, 0),
         error=TransactionException.TYPE_6_INVALID_FRAME_EXECUTION,
     )
@@ -528,9 +551,9 @@ def test_deploy_frame_shape(
 ) -> None:
     """
     Refuse a deployment whose `deploy` frame is not a single first
-    `DEFAULT` frame with no flags.
+    `DEFAULT` frame with no flags after the proof frame.
     """
-    owner = OWNERS[scheme]()
+    owner = make_owner(scheme, pre, 1)
     initcode = wallet_initcode(wallet(owner))
     factory = pre.deploy_contract(code=FACTORY_CODE)
     sender = account_address(factory, initcode)
@@ -562,16 +585,15 @@ def test_deploy_frame_shape(
         ]
         error = TransactionException.TYPE_6_INVALID_FRAME_EXECUTION
     elif shape == "deploy_after_verify":
-        # The sender has no code yet, so its default code rejects the
-        # owner's entry.
+        # The sender has no code yet, so its default code finds no
+        # `SECP256K1_VERIFIER` claim keyed by the sender's address.
         frames = [self_verify_frame(), deploy]
         error = TransactionException.TYPE_6_INVALID_FRAME_EXECUTION
     else:
         raise ValueError(f"unknown shape: {shape}")
-    tx = owner_transaction(
+    tx = Transaction(
         sender=sender,
-        owner=owner,
-        frames=frames + [user_op(pre)],
+        frames=[owner.proof(), *frames, user_op(pre)],
         error=error,
     )
 
@@ -584,25 +606,41 @@ def test_deploy_frame_shape(
 
 
 @pytest.mark.parametrize(
-    "gas_read", [False, True], ids=["gas_before_call", "gas_popped"]
+    "gas_read,broadcast",
+    [
+        pytest.param(None, True, id="no_read"),
+        pytest.param("verifier", True, id="gas_popped_in_verifier"),
+        pytest.param("wallet", False, id="gas_popped_in_wallet"),
+    ],
 )
-def test_arbitrary_wallet_gas_read(
-    mempool_test: MempoolTestFiller, pre: Alloc, gas_read: bool
+def test_contract_verifier_gas_read(
+    mempool_test: MempoolTestFiller,
+    pre: Alloc,
+    gas_read: str | None,
+    broadcast: bool,
 ) -> None:
     """
-    Refuse a deployment whose `ARBITRARY` wallet reads `GAS` other than
-    to pass it to its `ecrecover` call, and admit the same wallet without
-    the read.
+    Admit a deployment whose owner proves with a contract verifier that
+    reads `GAS` other than to pass it to its `ecrecover` call, since a
+    `proof` frame's gas depends only on the transaction, and refuse the
+    same read in the wallet's `VERIFY` frame.
     """
-    owner = OWNERS["arbitrary"]()
-    wallet_code = wallet(owner)
-    if gas_read:
-        wallet_code = Op.POP(Op.GAS) + wallet_code
-    _, tx = deploying_transaction(pre, owner, wallet_code=wallet_code)
+    owner = make_owner("contract", pre, 1)
+    if gas_read == "verifier":
+        owner = Owner(
+            owner.signer,
+            pre.deploy_contract(Op.POP(Op.GAS) + CONTRACT_VERIFIER_CODE),
+        )
+    check = claim_holds(owner, Op.TXPARAM(Spec.TXPARAM_SIG_HASH))
+    if gas_read == "wallet":
+        check = Op.POP(Op.GAS) + check
+    _, tx = deploying_transaction(
+        pre, owner, wallet_code=approving_code(check)
+    )
 
     mempool_test(
         pre=pre,
         tx=tx,
-        broadcast=not gas_read,
+        broadcast=broadcast,
         rules=[MempoolRule.BANNED_OPCODE],
     )

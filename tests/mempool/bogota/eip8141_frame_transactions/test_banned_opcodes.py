@@ -53,7 +53,7 @@ BANNED_READS = [
     pytest.param(lambda _: Op.SLOTNUM, id="SLOTNUM"),
     pytest.param(lambda account: Op.BALANCE(account), id="BALANCE"),
     pytest.param(lambda _: Op.SELFBALANCE, id="SELFBALANCE"),
-    # `GAS` is allowed only directly before a `*CALL`.
+    # In a `VERIFY` frame, `GAS` is allowed only directly before a `*CALL`.
     pytest.param(lambda _: Op.GAS, id="GAS"),
 ]
 """

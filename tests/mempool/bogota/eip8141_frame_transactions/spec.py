@@ -31,12 +31,15 @@ class MempoolRule(StrEnum):
     """`SLOAD` reads storage outside `tx.sender` before the payer is set."""
 
     PREFIX_SHAPE = "FRAME_TRANSACTION_VALIDATION_PREFIX_SHAPE"
-    """The validation prefix matches a recognized prefix shape."""
+    """
+    The validation prefix, after its proof frames and any `expiry_verify`
+    frame, matches a recognized prefix shape.
+    """
 
     VERIFY_GAS = "FRAME_TRANSACTION_VALIDATION_PREFIX_GAS_CAP"
     """
-    Prefix execution limits plus signature validation fit
-    `MAX_VERIFY_GAS`.
+    The execution limits of the prefix's frames, its proof frames included,
+    fit `MAX_VERIFY_GAS`.
     """
 
     VERIFY_STATE_GAS = "FRAME_TRANSACTION_VALIDATION_PREFIX_STATE_GAS_CAP"
